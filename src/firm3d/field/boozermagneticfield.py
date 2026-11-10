@@ -825,7 +825,7 @@ class BoozerAnalytic(BoozerMagneticField):
         if self.etabar != 0:
             drds = 0.5 * r * self.psi0 / psi
             dmodBds[:, 0] = (
-                self.B0 * self.etabar * drds * np.cos(thetas - self.N * zetas)
+               - self.B0 * self.etabar * drds * np.cos(thetas - self.N * zetas)
             )
         else:
             dmodBds[:, 0] = 0
@@ -837,7 +837,7 @@ class BoozerAnalytic(BoozerMagneticField):
         zetas = points[:, 2]
         psi = s * self.psi0
         r = np.sqrt(np.abs(2 * psi / self.Bbar))
-        dmodBdtheta[:, 0] = -self.B0 * self.etabar * r * np.sin(
+        dmodBdtheta[:, 0] = self.B0 * self.etabar * r * np.sin(
             thetas - self.N * zetas
         ) - np.sum(
             self.B0z[:, None]
@@ -855,7 +855,7 @@ class BoozerAnalytic(BoozerMagneticField):
         zetas = points[:, 2]
         psi = s * self.psi0
         r = np.sqrt(np.abs(2 * psi / self.Bbar))
-        dmodBdzeta[:, 0] = self.N * self.B0 * self.etabar * r * np.sin(
+        dmodBdzeta[:, 0] = -self.N * self.B0 * self.etabar * r * np.sin(
             thetas - self.N * zetas
         ) + np.sum(
             self.B0z[:, None]
