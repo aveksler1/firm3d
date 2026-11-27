@@ -1164,6 +1164,85 @@ def compute_pchi(
 
     return pchi
 
+def compute_ptheta(
+    field_or_saw,
+    points,
+    vpar,
+    mass,
+    charge,
+):
+   
+    if points.shape[1] not in [3, 4]:
+        raise ValueError(
+            "Points must have shape (npoints, 4) for (s, theta, zeta, t) or "
+            "(npoints, 3) for (s, theta, zeta)"
+        )
+    if isinstance(vpar, float):
+        vpar = np.array([vpar])
+    if isinstance(vpar, list):
+        vpar = np.array(vpar)
+    assert vpar.shape[0] == points.shape[0], (
+        "vpar must have the same number of points as points"
+    )
+
+    if isinstance(field_or_saw, ShearAlfvenWave):
+        field = field_or_saw.B0
+        field_or_saw.set_points(points)
+        alpha = field_or_saw.alpha()[:, 0]
+    else:
+        field = field_or_saw
+        alpha = 0.0
+        if points.shape == 4:
+            points = points[:, :3]
+        field.set_points(points)
+
+    modB = field.modB()[:, 0]
+    I = field.I()[:, 0]
+    psi = field.psi0 * points[:, 0]
+
+    ptheta = charge * psi + (mass * vpar / modB + charge * alpha) * I 
+
+    return ptheta
+
+def compute_pzeta(
+    field_or_saw,
+    points,
+    vpar,
+    mass,
+    charge,
+):
+   
+    if points.shape[1] not in [3, 4]:
+        raise ValueError(
+            "Points must have shape (npoints, 4) for (s, theta, zeta, t) or "
+            "(npoints, 3) for (s, theta, zeta)"
+        )
+    if isinstance(vpar, float):
+        vpar = np.array([vpar])
+    if isinstance(vpar, list):
+        vpar = np.array(vpar)
+    assert vpar.shape[0] == points.shape[0], (
+        "vpar must have the same number of points as points"
+    )
+
+    if isinstance(field_or_saw, ShearAlfvenWave):
+        field = field_or_saw.B0
+        field_or_saw.set_points(points)
+        alpha = field_or_saw.alpha()[:, 0]
+    else:
+        field = field_or_saw
+        alpha = 0.0
+        if points.shape == 4:
+            points = points[:, :3]
+        field.set_points(points)
+
+    modB = field.modB()[:, 0]
+    G = field.G()[:, 0]
+    psip = field.psip()[:, 0]
+
+    ptheta = charge * -psip + (mass * vpar / modB + charge * alpha) * G 
+
+    return ptheta
 
 def compute_Eprime(saw, points, vpar, mu, mass, charge, helicity_M, helicity_N):
     r"""
