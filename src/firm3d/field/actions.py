@@ -4,7 +4,8 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 from firm3d.field.boozermagneticfield import (
-    BoozerAnalytic
+    BoozerAnalytic,
+    BoozerSplineField
 )
 
 from firm3d.field.tracing import (
@@ -17,22 +18,307 @@ from firm3d.field.tracing_helpers import (
 )
 
 from firm3d.field.action_helpers import (
-    check_expression_conditionals,
-    check_expression_conditionals_finite_mu,
     jchi_finite_mu,
     omegachi_finite_mu,
-    jchi_finite_mu_test,
-    omegachi_finite_mu_test
+)
+
+from firm3d.field.trajectory_helpers import (
+    compute_ptheta,
+    compute_pzeta
 )
 
 from scipy.interpolate import CubicSpline
 from scipy import optimize
+from scipy.fft import fft2
+from scipy.interpolate import RegularGridInterpolator
+
 
 __all__ = [
-    "JchiAction"
+    "QuasisymmetricNAETransformation",
+    "OmnigenousTransformation"
 ]
 
-class JchiAction(object):
+class OmnigenousTransformation(object):
+    r"""A class that computes the action J_theta and J_zeta given 
+    the expressions provided by Lee (2026)
+    """
+    def __init__(self, Ekin, mass, q, mu_frac=0, outdir=None, subdir=None):
+        self.Ekin = Ekin
+        self.mass = mass
+        self.q = q
+        self.mu_frac = mu_frac
+        
+        self.outdir = outdir
+        self.subdir = subdir
+        if self.outdir:
+            os.makedirs(self.outdir, exist_ok=True)
+        else:
+            self.outdir = "."
+        if self.subdir:
+            os.makedirs(os.path.join(self.outdir, self.subdir), exist_ok=True)
+
+    def initField(self, fname, helicity_M=None, helicity_N=None):
+        self.fname = fname
+
+        self.field  = BoozerSplineField(
+            equil=fname,
+            mpol=32,
+            ntor=32,
+            ntheta=48,
+            nzeta=48,
+            helicity_M=helicity_M,
+            helicity_N=helicity_N
+        )   
+
+        self.all_points = np.column_stack(
+            (self.field.s_grid_3d.ravel(),
+            self.field.theta_grid_3d.ravel(),
+            self.field.zeta_grid_3d.ravel())
+        )
+
+        self.all_points = np.ascontiguousarray(self.all_points, dtype=np.float64)
+        self.field.set_points(self.all_points)
+        
+        self.modB = self.field.modB()[:, 0]
+        self.Bmax = np.max(self.field.modB()[:, 0])
+        self.Bmin = np.min(self.field.modB()[:, 0])
+        
+        self.mumax = self.Ekin / self.Bmax
+        self.mu = self.mu_frac * self.mumax
+
+    def get_PsiInterp(self, ns, ntheta, nzeta, mmax=None, nmax=None):
+        """
+        Compute FosterLeePsi over grid with dimensions (ns, ntheta, nzeta). The
+        number of modes should be specified such that no aliasing effects occur
+        (i.e if mmax > (ntheta - 1) // 2, or nmax > (nzeta - 1) // 2)
+        """
+        nfp = self.field.nfp
+        S = np.linspace(0, 1, ns, endpoint=True)
+        TH = np.linspace(0, 2*np.pi, ntheta, endpoint=False)
+        ZE = np.linspace(0, (2*np.pi) / nfp, nzeta, endpoint=False)
+
+        S_3d, TH_3d, ZE_3d = np.meshgrid(S, TH, ZE, indexing='ij')
+
+        target_shape= (ns, ntheta, nzeta)
+
+        points = np.column_stack((S_3d.ravel(), TH_3d.ravel(), ZE_3d.ravel())) 
+        points = np.ascontiguousarray(points, dtype=np.float64)
+        self.field.set_points(points)
+
+        modB = self.field.modB()[:, 0].reshape(target_shape)
+        Bzeta = self.field.G()[:, 0].reshape(target_shape)
+        Btheta = self.field.I()[:, 0].reshape(target_shape)
+        iota = np.reshape(self.field.iota(), target_shape)[:, 0, 0] # Iota is only a function of psi, so this is okay?? 
+
+        vpar = self.compute_vpar(points).reshape(target_shape) # only for co-passing
+        rhopar = self.mass * vpar / (self.q * modB)
+
+        # Converts our arrays to be fully periodic in theta from 0 to 2pi
+        rhoparBzeta = rhopar * Bzeta
+        rhoparBtheta = rhopar * Btheta
+
+        rhoparBzeta_ft = fft2(rhoparBzeta, axes=(1, 2))
+        rhoparBtheta_ft = fft2(rhoparBtheta, axes=(1, 2))
+
+        if mmax is None:
+            mmax = (ntheta - 1) // 2
+        if nmax is None:
+            nmax = (nzeta - 1) // 2
+
+        partialS1partialtheta = np.zeros(target_shape, dtype=complex)
+
+        for m in range(-mmax, mmax + 1): # Loop over all m modes
+            for k in range(-nmax, nmax + 1):
+                if m == 0: # Skips all m=0 modes as they are 0 when multiplying by m
+                    continue
+                # Accounts for the fact that zeta really runs from 0 to 2pi,
+                # which means that the n'th mode is actually nfp times the k mode
+                # on the zeta grid, as the mode number would repeat nfp times 
+                n = nfp * k 
+                
+                denom = m * iota - n
+
+                # The modulus here takes negative mode numbers and pushes them 
+                # to the right hand side so that we don't have to do any 
+                # shifts of the fft outputs.
+                idx_m = m % ntheta 
+                # -k here because scipy expects +n\zeta, but our series is
+                # defined as -n\zeta
+                idx_n = (-k) % nzeta 
+                coef = (rhoparBzeta_ft[:, idx_m, idx_n] + iota * rhoparBtheta_ft[:, idx_m, idx_n]) / (ntheta * nzeta)
+                term = -m * coef / denom
+
+                partialS1partialtheta += term[:, None, None] * np.exp(1J * (m * TH_3d - n * ZE_3d))            
+
+        # Here you could check that the imaginary parts are all almost machine precision small
+        assert(np.all(np.abs(partialS1partialtheta.imag) < 1e-10))
+        g1psi = partialS1partialtheta.real + rhopar * Btheta
+        psi = S_3d*self.field.psi0
+
+        psi = psi.reshape(target_shape)
+
+        Psi = psi + g1psi
+        
+        Psi_interp = self._periodic_interp(S, TH, ZE, Psi, npad=3)
+        return Psi_interp
+
+    def get_Actions(self, s_tr, ns, ntheta, nzeta):
+
+        nfp = self.field.nfp
+        S = np.linspace(0, 1, ns, endpoint=True)
+        TH = np.linspace(0, 2*np.pi, ntheta, endpoint=False)
+        ZE = np.linspace(0, (2*np.pi) / nfp, nzeta, endpoint=False)
+
+        S_3d, TH_3d, ZE_3d = np.meshgrid(S, TH, ZE, indexing='ij')
+        target_shape = (ns, ntheta, nzeta)
+
+        points_grid = np.vstack((S_3d.ravel(), TH_3d.ravel(), ZE_3d.ravel())).T # Might need another operation
+        points_grid = np.ascontiguousarray(points_grid, dtype=np.float64)
+        self.field.set_points(points_grid)
+        modB = self.field.modB()[:, 0].reshape(target_shape)
+        Bzeta = self.field.G()[:, 0].reshape(target_shape)
+        Btheta = self.field.I()[:, 0].reshape(target_shape)
+        iota = self.field.iota()[:, 0].reshape(target_shape)
+        psi_p = self.field.psip()[:, 0].reshape(target_shape)
+
+        # Converts our arrays to be fully periodic in theta from 0 to 2pi
+        bzeta = Bzeta / modB
+        btheta = Btheta / modB
+
+        vpar = self.compute_vpar(points_grid).reshape(target_shape)
+
+        integrand = self.mass * vpar * (bzeta + iota * btheta)
+        integral_kernel = np.mean(integrand, axis=(1, 2))
+        integral_interp = CubicSpline(S, integral_kernel)
+
+        psi_p_interp = CubicSpline(S, psi_p[:, 0, 0])
+
+        # Compute actions along trajectory
+        S_tr = s_tr
+        Psi = self.field.psi0*S_tr 
+        Jtheta = self.q*Psi    
+        # What should normalization here be?
+        Jzeta = -self.q * psi_p_interp(S_tr) + integral_interp(S_tr)#*(1/(2*np.pi)**2)
+
+        return Jtheta, Jzeta
+
+    def compute_vpar(self, points):
+        """
+        Compute vpar given a particular point in space and the assigned mu.
+        """
+        self.field.set_points(np.atleast_2d(points))
+        modB = self.field.modB()[:, 0]
+        vpar = np.sqrt((2 * (self.Ekin - self.mu * modB)) / self.mass)
+
+        return vpar
+
+    def compute_S(self, s, theta, zeta, Psi_interp):
+        """
+        Evaluate the normalized invariant S = Psi / psi0 at (s, theta, zeta).
+        Angles may be arbitrary; they are mapped onto the interpolation grid.
+        """
+        s = np.atleast_1d(np.asarray(s, dtype=np.float64))
+        theta = np.atleast_1d(np.asarray(theta, dtype=np.float64)).copy()
+        zeta = np.atleast_1d(np.asarray(zeta, dtype=np.float64)).copy()
+
+        return Psi_interp(np.column_stack((s, theta, zeta))) / self.field.psi0
+
+    def _solve_s_on_torus(self, S, theta, zeta, Psi_interp):
+        """
+        Find little s such that Psi(s, theta, zeta) / psi0 = S, i.e. the point
+        at (theta, zeta) that lies on the invariant torus labelled by S.
+        """
+        def residual(s):
+            return S - self.compute_S(s, theta, zeta, Psi_interp)[0]
+
+        # Psi ~ psi0 * s to leading order, so S is a good initial guess
+        x = optimize.root_scalar(residual, x0=S, x1=S * (1 + 1e-3))
+        if not (x.converged and 0 < x.root < 1):
+            raise Exception(
+                f"Root solve failed for S = {S} at theta={theta}, zeta={zeta} "
+                f"(converged={x.converged}, root={x.root})"
+            )
+        return x.root
+
+    def _periodic_interp(self, S, TH, ZE, F, npad=3):
+        """Cubic interpolator on (S, TH, ZE) with periodic padding in both angles."""
+        dth, dze = TH[1] - TH[0], ZE[1] - ZE[0]
+        k = np.arange(1, npad + 1)
+        TH_p = np.concatenate((TH[0] - dth * k[::-1], TH, TH[-1] + dth * k))
+        ZE_p = np.concatenate((ZE[0] - dze * k[::-1], ZE, ZE[-1] + dze * k))
+        F_p = np.pad(F, ((0, 0), (npad, npad), (npad, npad)), mode="wrap")
+
+        return RegularGridInterpolator(
+            (S, TH_p, ZE_p), F_p, method="cubic", bounds_error=False, fill_value=np.nan
+        )
+
+    def getJThetaNumeric(self, S, theta, zeta, Psi_interp, npoints):
+        r"""
+        Computes J_theta = (1/2pi) \oint P_theta dtheta along a theta-loop at
+        fixed zeta lying on the invariant torus Psi / psi0 = S.
+
+        args:
+            S (float): normalized invariant Psi / psi0 labelling the torus
+            theta (float): unused (loop runs over all theta); kept for symmetry
+            zeta (float): fixed zeta of the loop
+            Psi_interp: interpolator of Psi on (s, theta, zeta) grid
+            npoints (int): number of points along the loop
+        """
+        thetas = np.linspace(0, 2*np.pi, npoints, endpoint=False)
+        ss = np.array([
+            self._solve_s_on_torus(S, theta_val, zeta, Psi_interp)
+            for theta_val in thetas
+        ])
+
+        points = np.column_stack((ss, thetas, np.full_like(thetas, zeta)))
+        ptheta = self.compute_normalized_momenta(points)[0]
+
+        return np.sum(ptheta) * (thetas[1] - thetas[0]) / (2*np.pi)
+
+    def getJZetaNumeric(self, S, theta, zeta, Psi_interp, npoints):
+        r"""
+        Computes J_zeta = (1/2pi) \oint P_zeta dzeta along a zeta-loop at
+        fixed theta lying on the invariant torus Psi / psi0 = S.
+
+        args:
+            S (float): normalized invariant Psi / psi0 labelling the torus
+            theta (float): fixed theta of the loop
+            zeta (float): unused (loop runs over all zeta); kept for symmetry
+            Psi_interp: interpolator of Psi on (s, theta, zeta) grid
+            npoints (int): number of points along the loop
+        """
+        zetas = np.linspace(0, (2*np.pi) / self.field.nfp, npoints, endpoint=False)
+        ss = np.array([
+            self._solve_s_on_torus(S, theta, zeta_val, Psi_interp)
+            for zeta_val in zetas
+        ])
+
+        points = np.column_stack((ss, np.full_like(zetas, theta), zetas))
+        pzeta = self.compute_normalized_momenta(points)[1]
+
+        return (np.sum(pzeta) * (zetas[1] - zetas[0])) / ((2*np.pi) / self.field.nfp)
+
+    def compute_normalized_momenta(self, points):
+        """
+        Computes the canonical momenta P_theta and P_zeta.
+
+        args:
+            points (np.array(npoints, 3)): s, theta, zeta coordinates
+
+        returns:
+            ptheta, pzeta
+        """
+        points = np.ascontiguousarray(np.atleast_2d(points), dtype=np.float64)
+        
+        vpar = self.compute_vpar(points)
+
+        ptheta = compute_ptheta(self.field, points, vpar, self.mass, self.q)
+        pzeta = compute_pzeta(self.field, points, vpar, self.mass, self.q)
+
+        return ptheta, pzeta
+
+
+class QuasisymmetricNAETransformation(object):
     r"""A class that computes the action $\J_\chi$.
 
     This class computes the action $J_\chi$ for a near-axis expansion magnetic
@@ -227,25 +513,56 @@ class JchiAction(object):
             peta = peta_term1 + peta_term2
             return pchi, peta
 
-    def getJEtaNumeric(self, peta_target, nchi):
-        # Create evenly spaced points in chi, as well as s array to store
-        # s values
-        chis = np.linspace(0, 2*np.pi, nchi, endpoint=False)
-        ss = np.zeros(len(chis))
-        # Eta is needed to convert from chi to theta & zeta, and must be
-        # constant in the integration
-        eta_val = 0
-        etas = np.full_like(chis, fill_value=eta_val)
+    def getJEtaAnalytic(self, s, theta, zeta):
+        """
+        Returns J_\eta, the action corresponding to the canonical coordinate 
+        \eta. Note that there is no first order contribution as we have set
+        P_\eta^{(1)} = 0. 
+        """
+        init_point = np.ascontiguousarray(np.array([s, theta, zeta]), dtype=np.float64)
+        init_vpar = self.compute_vpar([init_point]) # needs to be a list or else errors
+        init_peta = self.compute_normalized_momenta(
+            [init_point], 
+            init_vpar, 
+            terms=False
+        )[1][0] 
 
-        # Iterate ove rchi values
-        for i, chi_val in enumerate(chis):
-            # Define a function to pass into scipy.optimize.root_scalar
-            # that takes in one argument s.
-            # This could probably be simplified by defining it earlier and 
-            # using a lambda function so that s can be passed in, in addition to
-            # chi_val and eta_val, but instead we redefine the function every
-            # time.
-            def root_peta(s):
+        psi0 = (self.jac / (self.helicity_N - self.helicity_M*self.iota0)) * init_peta
+        Jeta0_analytic = (
+            (psi0 / self.jac) * (self.helicity_N - self.helicity_M * self.iota0) 
+        )
+
+        return Jeta0_analytic
+
+    def getJEtaNumeric(self, s, theta, zeta, neta):
+        """
+        This function integrates over a contour of $\eta$ from 0 to 2\pi while 
+        keeping H, $P_\chi$ and $\chi$ constant. 
+
+        This function is very general and does not assume any dependence of the 
+        momenta on one coordinate as opposed to another. 
+        """
+
+        # For the numeric computation, I want to travel over the P_eta contour
+        # that corresponds to position s, theta, zeta. 
+        init_chi = self.helicity_M * theta - self.helicity_N * zeta
+        init_point = np.ascontiguousarray(np.array([s, theta, zeta]), dtype=np.float64)
+        init_vpar = self.compute_vpar([init_point]) # needs to be a list or else errors
+        init_pchi = self.compute_normalized_momenta(
+            [init_point], 
+            init_vpar, 
+            terms=False
+        )[0][0] 
+        # Create evenly spaced points in etas, as well as s array to store
+        # s values
+        etas = np.linspace(0, 2*np.pi, neta, endpoint=False)
+        ss = np.zeros(len(etas))
+
+        pchi_target = init_pchi
+        chi_val = init_chi
+        # Iterate over eta values
+        for i, eta_val in enumerate(etas):
+            def root_pchi(s):
                 theta = (1 / self.jac) * (
                     -self.helicity_Np * chi_val + self.helicity_N * eta_val
                 )
@@ -257,16 +574,16 @@ class JchiAction(object):
 
                 # Extracts Peta and then extracts value from array
                 vpar = self.compute_vpar([point]) # needs to be a list or else errors
-                peta = self.compute_normalized_momenta(
+                pchi = self.compute_normalized_momenta(
                     [point], 
                     vpar, 
                     terms=False
-                )[1][0] 
+                )[0][0] 
                 # The root of this function is when peta = peta_target
-                return peta_target - peta
+                return pchi_target - pchi
             
             x = optimize.root_scalar(
-                root_peta,
+                root_pchi,
                 x0 = 0.5, 
             )
             # If successful, save the root into an array
@@ -276,34 +593,31 @@ class JchiAction(object):
             else:
                 print(x.converged)
                 print(x.root)
-                raise Exception(f"Root solve failed for Peta = {peta_target}!")
+                raise Exception(f"Root solve failed for Pchi = {pchi_target}!")
         ss = np.array(ss)
-        # Useful to later visualize how the deviation of the drift surfaces to 
-        # the flux surfaces changes.
-        self.sdiff = np.max(ss) - np.min(ss) 
-        # Built points out of s, theta, zeta arr
+        # Build the points out of the s, chi, eta arrays
         thetas = (1 / self.jac) * (
-            -self.helicity_Np * chis + self.helicity_N * etas
+            -self.helicity_Np * init_chi + self.helicity_N * etas
         )
         zeta = (1 / self.jac) * (
-            -self.helicity_Mp * chis + self.helicity_M * etas
+            -self.helicity_Mp * init_chi + self.helicity_M * etas
         )
-        points_constPeta = np.vstack((ss, thetas, zeta)).T
-        points_constPeta = np.ascontiguousarray(points_constPeta, dtype=np.float64)
+        points_constPchi = np.column_stack((ss, thetas, zeta))
+        points_constPchi = np.ascontiguousarray(points_constPchi, dtype=np.float64)
         # vpar = np.full(shape=nchi, fill_value = self.vpar0)
-        vpar = self.compute_vpar(points_constPeta)
+        vpar = self.compute_vpar(points_constPchi)
         # Compute Pchi at constant Peta
-        peta_constPeta = self.compute_normalized_momenta(
-            points_constPeta, 
+        peta_constPchi = self.compute_normalized_momenta(
+            points_constPchi, 
             vpar, 
             terms=False
         )[1]
         # Perform integration to compute Jchi
-        Jeta_numeric =  (np.sum(peta_constPeta) * (chis[1]-chis[0])) / (2*np.pi)
+        Jeta_numeric =  (np.sum(peta_constPchi) * (etas[1]-etas[0])) / (2*np.pi)
 
         return Jeta_numeric
 
-    def getJChiAnalytic_new(self, s, theta, zeta):
+    def getJChiAnalytic(self, s, theta, zeta):
         """
         Note that field.psi0 is not the same as psibar0
         """
@@ -316,10 +630,8 @@ class JchiAction(object):
             terms=False
         )[1][0] 
 
-        # psibar0 = (self.field.psi0/self.psi_norm) * s
-        # peta0 = (1 / (self.jac)) * (psibar0 * (self.helicity_N - self.helicity_M * self.iota0))
         psibar0 = self.jac * init_peta / (self.helicity_N - self.helicity_M*self.iota0)
-        # print(psibar0, (self.field.psi0/self.psi_norm) * s, self.field.psi0/self.psi_norm)
+
         self.Jchi0_analytic = (
             init_peta * (
                     (
@@ -342,11 +654,11 @@ class JchiAction(object):
         A3 = mubar * Bbar
         A4 = np.sqrt(2 * psibar0 / Bbar)
 
-        self.Jchi1_analytic = jchi_finite_mu_test(A1, A2, A3, A4) / (2*np.pi)
+        self.Jchi1_analytic = jchi_finite_mu(A1, A2, A3, A4) / (2*np.pi)
         
         return self.Jchi0_analytic + self.Jchi1_analytic
 
-    def getJChiNumeric_new(self, s, theta, zeta, nchi):
+    def getJChiNumeric(self, s, theta, zeta, nchi):
         """
         This function compute the numeric Jchi action by integrating over a
         contour of \chi while holding other canonical momenta and coordinates, 
@@ -354,9 +666,7 @@ class JchiAction(object):
         """
         # For the numeric computation, I want to travel over the P_eta contour
         # that corresponds to position s, theta, zeta. 
-        init_eta = (1 / self.jac) * (
-            self.helicity_Mp * theta - self.helicity_Np * zeta
-        )
+        init_eta = self.helicity_Mp * theta - self.helicity_Np * zeta
         init_point = np.ascontiguousarray(np.array([s, theta, zeta]), dtype=np.float64)
         init_vpar = self.compute_vpar([init_point]) # needs to be a list or else errors
         init_peta = self.compute_normalized_momenta(
@@ -418,7 +728,7 @@ class JchiAction(object):
         zeta = (1 / self.jac) * (
             -self.helicity_Mp * chis + self.helicity_M * init_eta
         )
-        points_constPeta = np.vstack((ss, thetas, zeta)).T
+        points_constPeta = np.column_stack((ss, thetas, zeta))
         points_constPeta = np.ascontiguousarray(points_constPeta, dtype=np.float64)
         vpar = self.compute_vpar(points_constPeta)
         # Compute Pchi at constant Peta
@@ -431,181 +741,8 @@ class JchiAction(object):
         Jchi_numeric =  (np.sum(pchi_constPeta) * (chis[1]-chis[0])) / (2*np.pi)
 
         return Jchi_numeric
-    
-    def getJChiNumeric(self, peta_target, nchi):
-        """
-        Computes J_\chi by numerical integration over a phase space trajectory
-        of a purely passing (\mu=0) particle.
 
-        The integration is performed over a phase space trajectory, which 
-        requires arrays in the canonical coordinate \chi and the canonical
-        momentum P_\chi.
-
-        An array over a cycle in \chi from 0 to 2\Pi is generated. For each 
-        \chi value, the s coordinate that corresponds to 'peta_target' is 
-        computed. 
-
-        The s coordinate are saved into a list. 
-
-        The s and chi lists are used to create a list of points (s, theta, zeta)
-        over which P_\chi is computed.
-
-        The resulting P_\chi array is determined at constant P_\eta (as well as
-        energy and \eta).
-
-        Finally, the array is integrated over the cycle to compute the numerical
-        action.
-
-        Args:
-            peta_target (float): The target peta value used in the root solve.
-            nchi (int): Resolution of phase space trajectory used in the
-                integration.
-
-        Return:
-            Jchi_numeric (float): Numerical estimate of J_\chi.
-        """
-        # Create evenly spaced points in chi, as well as s array to store
-        # s values
-        chis = np.linspace(0, 2*np.pi, nchi, endpoint=False)
-        ss = np.zeros(len(chis))
-        # Eta is needed to convert from chi to theta & zeta, and must be
-        # constant in the integration
-        eta_val = 0
-        etas = np.full_like(chis, fill_value=eta_val)
-
-        # Iterate ove rchi values
-        for i, chi_val in enumerate(chis):
-            # Define a function to pass into scipy.optimize.root_scalar
-            # that takes in one argument s.
-            # This could probably be simplified by defining it earlier and 
-            # using a lambda function so that s can be passed in, in addition to
-            # chi_val and eta_val, but instead we redefine the function every
-            # time.
-            def root_peta(s):
-                theta = (1 / self.jac) * (
-                    -self.helicity_Np * chi_val + self.helicity_N * eta_val
-                )
-                zeta = (1 / self.jac) * (
-                    -self.helicity_Mp * chi_val + self.helicity_M * eta_val
-                )
-                # Save coordinates as a point
-                point = np.ascontiguousarray(np.array([s, theta, zeta]), dtype=np.float64)
-                # print(point)
-                # Extracts Peta and then extracts value from array
-                vpar = self.compute_vpar([point]) # needs to be a list or else errors
-                peta = self.compute_normalized_momenta(
-                    [point], 
-                    vpar, 
-                    terms=False
-                )[1][0] 
-                # The root of this function is when peta = peta_target
-                return peta_target - peta
-            
-            x = optimize.root_scalar(
-                root_peta,
-                x0 = 0.5, 
-            )
-            # If successful, save the root into an array
-            if x.converged and x.root > 0:
-                s_target = x.root
-                ss[i] = s_target
-            else:
-                print(x.converged)
-                print(x.root)
-                raise Exception(f"Root solve failed for Peta = {peta_target}!")
-        ss = np.array(ss)
-        # Useful to later visualize how the deviation of the drift surfaces to 
-        # the flux surfaces changes.
-        self.sdiff = np.max(ss) - np.min(ss) 
-        # Built points out of s, theta, zeta arr
-        thetas = (1 / self.jac) * (
-            -self.helicity_Np * chis + self.helicity_N * etas
-        )
-        zeta = (1 / self.jac) * (
-            -self.helicity_Mp * chis + self.helicity_M * etas
-        )
-        points_constPeta = np.vstack((ss, thetas, zeta)).T
-        points_constPeta = np.ascontiguousarray(points_constPeta, dtype=np.float64)
-        # vpar = np.full(shape=nchi, fill_value = self.vpar0)
-        vpar = self.compute_vpar(points_constPeta)
-        # Compute Pchi at constant Peta
-        pchi_constPeta = self.compute_normalized_momenta(
-            points_constPeta, 
-            vpar, 
-            terms=False
-        )[0]
-        # Perform integration to compute Jchi
-        Jchi_numeric =  (np.sum(pchi_constPeta) * (chis[1]-chis[0])) / (2*np.pi)
-        # Downsample the number of points used in plotting later
-        self.ss_plot = ss[::nchi//10]
-        self.chis_plot = chis[::nchi//10]
-
-        return Jchi_numeric
-
-    def getJeta(self, peta0):
-        psi0 = (self.jac / (self.helicity_N - self.helicity_M*self.iota0)) * peta0
-        Jeta0_analytic = (
-            (psi0 / self.jac) * (self.helicity_N - self.helicity_M * self.iota0) 
-        )
-        return Jeta0_analytic
-
-    def getJchi(self, peta, nchi):
-        """
-        Call functions to compute numerical and analytic functions, and save 
-        them as member variables. 
-
-        Args:
-            peta (float): Peta value used to compute the actions. This is the 
-                0th order Peta.
-            nchi (int): The resolution in chi for the numerical action integral
-        
-        Returns:
-            None
-        """
-        self.JChi_numeric = self.getJChiNumeric(peta, nchi)
-        self.JChi0_analytic = self.getJChiAnalytic0thOrder(peta)
-        self.JChi1_analytic = self.getJChiAnalytic1stOrderFiniteMu(peta)
-        
-    def getJChiAnalytic0thOrder(self, peta):
-        r"""
-        Computes the 0th order analytic action derived in the NAE, \rho_\star
-        expansion of the canonical momenta.
-
-        Args:
-            peta (float): 0th order Peta value used in calculation
-
-        Returns:
-            Jchi0_analytic (float): 0th order J_\chi
-        """
-        Jchi0_analytic = (
-            peta * (
-                    (
-                        (self.helicity_Mp * self.iota0 - self.helicity_Np) / 
-                        (self.helicity_N - self.helicity_M * self.iota0)
-                    )
-                )
-            )
-        return Jchi0_analytic
-
-    def getJChiAnalytic1stOrderFiniteMu(self, peta):
-        psi0 = (self.jac / (self.helicity_N - self.helicity_M*self.iota0)) * peta
-        B_norm = self.m_norm / (self.q * self.T_norm)
-        Bbar = self.B0 / B_norm
-        mu_norm = (self.q * self.L_norm**2) / self.T_norm
-        G_norm = (self.m_norm * self.L_norm) / (self.q* self.T_norm)
-        Gbar = self.G0 / G_norm
-        mubar = self.mu / mu_norm
-        Hbar = 1
-
-        A1 = np.sqrt(2) * Gbar / (Bbar * (self.helicity_M * self.iota0 - self.helicity_N))
-        A2 = Hbar
-        A3 = mubar * Bbar
-        A4 = np.sqrt(2 * psi0 / Bbar)
-
-        jchi_1_finite_mu = jchi_finite_mu_test(A1, A2, A3, A4)
-        return jchi_1_finite_mu / (2*np.pi)
-
-    def getOmegaAnalyticFiniteMu_new(self, s, theta, zeta):
+    def getOmegaAnalytic(self, s, theta, zeta):
         init_point = np.ascontiguousarray(np.array([s, theta, zeta]), dtype=np.float64)
         init_vpar = self.compute_vpar([init_point]) # needs to be a list or else errors
         init_peta = self.compute_normalized_momenta(
@@ -628,39 +765,11 @@ class JchiAction(object):
         A3 = mubar * Bbar
         A4 = np.sqrt(2 * psibar0 / Bbar)
 
-        # print("A4-1 = ", A4-1)
-        # q = A2 - A3*(A4+1)
-        # print("q = ", q)
-
-        omega = omegachi_finite_mu_test(A1, A2, A3, A4)
+        omega = omegachi_finite_mu(A1, A2, A3, A4)
 
         return omega
 
-    def getOmegaAnalyticFiniteMu(self, peta):
-        psi0 = (self.jac / (self.helicity_N - self.helicity_M*self.iota0)) * peta
-        # print("psi0 here = ", psi0)
-        G_norm = (self.m_norm * self.L_norm) / (self.q* self.T_norm)
-        Gbar = self.G0 / G_norm
-        B_norm = self.m_norm / (self.q * self.T_norm)
-        Bbar = self.B0 / B_norm
-        mu_norm = (self.q * self.L_norm**2) / self.T_norm
-        mubar = self.mu / mu_norm
-        Hbar = 1
-
-        A1 = np.sqrt(2) * Gbar / (Bbar * (self.helicity_M * self.iota0 - self.helicity_N))
-        A2 = Hbar
-        A3 = mubar * Bbar
-        A4 = np.sqrt(2 * psi0 / Bbar)
-
-        # print("A4-1 = ", A4-1)
-        # q = A2 - A3*(A4+1)
-        # print("q = ", q)
-
-        omega = omegachi_finite_mu_test(A1, A2, A3, A4)
-
-        return omega
-
-    def getOmegaNumeric(self, s, dt=1e-8, plot=False):
+    def getOmegaNumeric(self, s, theta, zeta, dt=1e-8, plot=False):
         """
         Traces a particle at a given s value and computes its frequency by 
         averaging its chi trajectory. 
@@ -668,10 +777,7 @@ class JchiAction(object):
         Launches at chi = 0 so that P_\eta contour falls at the s value.
         """
         tmax = 5e-4
-        # Is this where I need to be careful about vpar and mu being defined
-        # per unit mass?
-        # Need to compute s such that it corresponds to P_eta(0)
-        point = np.ascontiguousarray(np.array([s, 0, 0]), dtype=np.float64)
+        point = np.ascontiguousarray(np.array([s, theta, zeta]), dtype=np.float64)
         vpar = self.compute_vpar([point])
         res_tys, _ = trace_particles_boozer(
             self.field,
@@ -692,10 +798,8 @@ class JchiAction(object):
         )
         res_tys = res_tys[0]
         t = res_tys[:, 0]
-        s_tr = res_tys[:, 1]
         theta_tr = np.unwrap(res_tys[:, 2])
         zeta_tr = res_tys[:, 3]
-        vpar_tr = res_tys[:, 4]
 
         chi_tr = self.helicity_M*theta_tr - self.helicity_N*zeta_tr
         # omega = ((chi_tr - chi_tr[0]) / t[-1])[-1]
@@ -722,48 +826,23 @@ class JchiAction(object):
         else:
             return omega * self.T_norm
 
-    def boozer_to_action_angle(self, s, theta, zeta, t):
+    def boozer_to_action_angle_analytic(self, s, theta, zeta, t):
         """
         Converts an alpha particle 
         """
-        psi = (self.field.psi0/self.psi_norm) * s
-        peta0 = (1 / (self.jac)) * (psi * (self.helicity_N - self.helicity_M * self.iota0))
-        # Compute and save Jchi
-        # self.getJchi(peta=peta0, nchi=int(1e3))
-        # Jchi = self.JChi_numeric
-        Jchi0 = self.getJChiAnalytic0thOrder(peta0)
-        Jchi1 = self.getJChiAnalytic1stOrderFiniteMu(peta0)
-        Jchi = Jchi0 + Jchi1
-
-        # Compute and save Jeta
-        Jeta = peta0 # self.getJeta(peta0)
+        # Compute and save actions
+        Jchi = self.getJChiAnalytic(s, theta, zeta)
+        Jeta = self.getJEtaAnalytic(s, theta, zeta)
         # Compute the angle coordinate
-        # Frequency is probably constant since J_eta doesnt depend on H?
-
-        point = np.ascontiguousarray([[s, theta, zeta]], dtype=np.float64)
-        vpar0 = self.compute_vpar(point)
-        _, peta_true = self.compute_normalized_momenta(point, vpar0)
-        omega_chi = self.getOmegaAnalyticFiniteMu(peta_true[0])
+        # First get the frequencies
+        omega_chi = self.getOmegaAnalytic(s, theta, zeta)
         omega_chi = omega_chi / self.T_norm
+        # Then evolve the angle by the frequency times the time. Note that this
+        # does not have the initial angle condition, which is important.
         theta_chi = omega_chi * t
+        theta_eta = None
 
-        # print(omega_chi, t, theta_chi)
-
-        return Jchi, theta_chi, omega_chi, Jeta
-
-    def boozer_to_action_angle_numeric(self, s, theta, zeta, t):
-        # psi = (self.field.psi0/self.psi_norm) * s
-        # peta0 = (1 / (self.jac)) * (psi * (self.helicity_N - self.helicity_M * self.iota0))
-        # Jchi = self.getJChiNumeric(peta0, nchi=1000)
-        point = np.ascontiguousarray(np.array([[s, theta, zeta]]), dtype=np.float64)
-        vpar = self.compute_vpar(point)
-        # compute_normalized_momenta returning an array, so we index it at 0 
-        peta_true = self.compute_normalized_momenta(point, vpar, terms=False)[1][0]
-        Jchi = self.getJChiNumeric(peta_true, nchi=1000)
-
-        Omegachi = None # self.getOmegaNumeric(s)
-
-        return Jchi, Omegachi
+        return Jchi, Jeta, theta_chi, theta_eta
 
     def initGrids(self, ns, nchi):
         r"""
@@ -802,126 +881,3 @@ class JchiAction(object):
         eta_mat = self.helicity_Mp*theta_mat - self.helicity_Np*zeta_mat
         self.eta_mat = eta_mat % (2*np.pi)
         
-
-    def initNormalizedMomentaMaps(self, nLevels):
-        """
-        Computes 2D arrays of the momenta (both term by term and the full 
-        expression). 
-
-        Args: 
-            nLevels (int): The number of levels to compute contours of momenta,
-                which can be used to ask for momenta at specified contour
-                levels. This is useful to overplot the root solve points on top
-                of a contour in the plot_figures function.
-        """
-        vpar = self.compute_vpar(
-            self.points
-        )
-
-        pchi_term1, pchi_term2, peta_term1, peta_term2 = self.compute_normalized_momenta(
-            points = self.points, 
-            vpar = vpar,
-            terms = True
-        )
-
-        self.pchi_term1 = pchi_term1.reshape(self.ns, self.nchi)
-        self.pchi_term2 = pchi_term2.reshape(self.ns, self.nchi)
-        self.peta_term1 = peta_term1.reshape(self.ns, self.nchi)
-        self.peta_term2 = peta_term2.reshape(self.ns, self.nchi)
-
-        self.peta_mat = self.peta_term1 + self.peta_term2
-        self.pchi_mat = self.pchi_term1 + self.pchi_term2
-
-        self.p_eta_spline_dict = {}
-        fig, ax = plt.subplots(1, 1)
-        im = ax.contour(
-            self.chi_mat, self.s_mat, self.peta_mat, levels=nLevels
-        )
-        for level, segments in zip(im.levels, im.allsegs):
-            combined_points = np.vstack(segments)
-
-            if combined_points.size == 0:
-                continue
-
-            chi_coords = combined_points[:, 0]
-            s_coords = combined_points[:, 1]
-
-            sorted_chi, unique_indices = np.unique(chi_coords, return_index=True)
-            sorted_s = s_coords[unique_indices]
-            
-            # Create and store the interpolant
-            self.p_eta_spline_dict[level] = CubicSpline(sorted_chi, sorted_s)
-
-        plt.close()
-
-        self.keys = np.array(list(self.p_eta_spline_dict.keys()))
-
-    def plot_figures(self, nLevels):
-        """
-        Creates and saves plots of 
-            1. The individual terms of P_\chi and their ratio
-            2. The magnetic field strength |B|
-            3. The momentum contours for P_\chi and P_\eta, as well as
-                overplots the points used in the numerical action integration if
-                already calculated.
-
-        Args:
-            nLevels (int): Number of levels for the contour plot
-        """
-        # Plot momenta map terms
-        fig, ax = plt.subplots(1, 3, figsize=(15, 5))
-        im0 = ax[0].pcolormesh(self.chi_mat, self.s_mat, self.pchi_term1)
-        plt.colorbar(im0, ax=ax[0], label=r"$\bar{\rho_\parallel} M' \bar{G} $")
-        im1 = ax[1].pcolormesh(self.chi_mat, self.s_mat, self.pchi_term2)
-        plt.colorbar(im1, ax=ax[1], label=r"$\bar{\psi} (M' \iota_0 - N')$")
-        im2 = ax[2].pcolormesh(self.chi_mat, self.s_mat, np.abs(self.pchi_term1 / self.pchi_term2), vmax = 0.3)
-        plt.colorbar(im2, ax=ax[2], label=r"$(\bar{\rho_\parallel} M' \bar{G} ) / (\bar{\psi} (M' \iota_0 - N'))$")
-        ax[0].set_xlabel("$\chi$")
-        ax[1].set_xlabel("$\chi$")
-        ax[2].set_xlabel("$\chi$")
-        ax[0].set_ylabel("$s$")
-        fig.tight_layout()
-        fig.savefig(os.path.join(self.outdir, self.subdir, "pchi_terms_normalized.pdf"))
-        plt.close()
-
-        # Plot modB
-        fig, ax = plt.subplots(1, 2, figsize=(10, 5))
-        self.field.set_points(self.points)
-        self.modB = self.field.modB()[:, 0].reshape(self.ns, self.nchi)
-        im0 = ax[0].pcolormesh(self.chi_mat, self.s_mat, self.modB)
-        plt.colorbar(im0, ax=ax[0], label="$|B|$")
-        im1 = ax[1].contourf(self.chi_mat, self.s_mat, self.modB)
-        plt.colorbar(im1, ax=ax[1], label="$|B|$")
-        ax[0].set_xlabel("$\chi$")
-        ax[1].set_xlabel("$\chi$")
-        ax[0].set_ylabel("s")
-        fig.tight_layout()
-        fig.savefig(os.path.join(self.outdir, self.subdir, "modB.pdf"))
-        plt.close()
-
-        # Plot momenta map s vs. chi with contours
-        fig, ax = plt.subplots(1, 2, figsize=(10, 5))
-        chi_cs = ax[0].contour(self.chi_mat, self.s_mat, self.pchi_mat, levels=nLevels, cmap='rainbow')
-        plt.colorbar(chi_cs, ax=ax[0], label="$P_\chi$")
-        eta_cs = ax[1].contour(self.chi_mat, self.s_mat, self.peta_mat, levels=nLevels, cmap='rainbow')
-        plt.colorbar(eta_cs, ax=ax[1], label="$P_\eta$")
-
-        if hasattr(self, 'ss_plot'):
-            ax[1].scatter(self.chis_plot, self.ss_plot, marker='*', color='k')
-
-        for path in chi_cs.get_paths():
-            if len(path.vertices) > 0:
-                s_start = path.vertices[:, 1].min()
-                ax[0].axhline(y=s_start, color='k', linestyle='--', alpha=0.5)
-
-        for path in eta_cs.get_paths():
-            if len(path.vertices) > 0:
-                s_start = path.vertices[:, 1].min()
-                ax[1].axhline(y=s_start, color='k', linestyle='--', alpha=0.5)
-
-        ax[0].set_xlabel("$\chi$")
-        ax[1].set_xlabel("$\chi$")
-        ax[0].set_ylabel("s")
-        fig.tight_layout()
-        fig.savefig(os.path.join(self.outdir, self.subdir, "momenta_mapping_contour.pdf"))
-        plt.close()
